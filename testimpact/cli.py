@@ -1,4 +1,4 @@
-"""Командная строка impact: отбор и запуск только затронутых тестов."""
+"""Command line for impact: select and run only the impacted tests."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from .cache import Cache
 from .config import Config, load_config
 from .gitdiff import GitError, changed_files, repo_root
 from .index import Index, build_index, is_test_path, test_modules
+from .messages import LANGS, resolve_lang, t
 from .select import Selection, select
 
 __all__ = ["build_parser", "main"]
@@ -22,7 +23,7 @@ _COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 
 def _setup_io() -> None:
-    """UTF-8 на выводе: иначе Windows-консоль с cp1252 падает на кириллице."""
+    """UTF-8 output: a cp1252 Windows console would crash on non-ASCII text."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
@@ -32,7 +33,7 @@ def _setup_io() -> None:
             continue
         try:
             reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):  # поток уже закрыт или не TextIOWrapper
+        except (ValueError, OSError):  # stream is closed or not a TextIOWrapper
             pass
 
 
@@ -56,46 +57,51 @@ def _all_tests(index: Index) -> list[str]:
     return [module.path for module in test_modules(index) if is_test_path(module.path)]
 
 
-def _print_selection(selection: Selection, base: str | None, *, explain: bool) -> None:
-    print(
-        f"{_paint('impact', '1')} · база: {base or 'HEAD'} · "
-        f"тестов: {selection.selected} из {selection.total} "
-        f"({selection.reduction_pct}% пропущено)"
+def _print_selection(selection: Selection, base: str | None, *, explain: bool, lang: str) -> None:
+    header = t(
+        "header",
+        lang,
+        base=base or "HEAD",
+        selected=selection.selected,
+        total=selection.total,
+        pct=selection.reduction_pct,
     )
+    print(f"{_paint('impact', '1')} {header}")
     if selection.config_trigger:
-        print(f"  конфиг {selection.config_trigger} → запускаем всё")
+        print(t("config", lang, path=selection.config_trigger))
     if selection.vanished:
-        print(f"  удалённые модули: {', '.join(selection.vanished)}")
+        print(t("vanished", lang, paths=", ".join(selection.vanished)))
     if selection.ignored:
         shown = ", ".join(selection.ignored[:5])
         if len(selection.ignored) > 5:
-            shown += f" и ещё {len(selection.ignored) - 5}"
-        print(f"  не влияет на тесты: {shown}")
+            shown += f" (+{len(selection.ignored) - 5})"
+        print(t("ignored", lang, paths=shown))
     if not selection.tests:
-        print("  затронутых тестов нет")
+        print(t("nothing", lang))
     for path in selection.tests:
         print(f"  {path}")
         chain = selection.reasons.get(path) or []
         if explain and len(chain) > 1:
             print("    " + " → ".join(chain))
     if selection.parse_errors:
-        print(f"  не удалось разобрать: {', '.join(sorted(selection.parse_errors))}")
+        print(t("parse_errors", lang, paths=", ".join(sorted(selection.parse_errors))))
 
 
 def _cmd_select(args: argparse.Namespace) -> int:
+    lang = args.lang
     root = _head(Path(args.root))
     index = _index_for(root, args)
 
     if args.all:
         tests = _all_tests(index)
-        payload = {"tests": tests, "total": len(tests), "base": None, "reason": "все тесты (--all)"}
+        payload = {"tests": tests, "total": len(tests), "base": None, "reason": t("all_reason", lang)}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         elif args.quiet:
             for path in tests:
                 print(path)
         else:
-            print(f"{_paint('impact', '1')} · --all: {len(tests)} тестов")
+            print(f"{_paint('impact', '1')} {t('all', lang, total=len(tests))}")
             for path in tests:
                 print(f"  {path}")
         return 0
@@ -136,18 +142,19 @@ def _cmd_select(args: argparse.Namespace) -> int:
         for path in selection.tests:
             print(path)
     else:
-        _print_selection(selection, args.base, explain=args.explain)
+        _print_selection(selection, args.base, explain=args.explain, lang=lang)
     return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    lang = args.lang
     root = _head(Path(args.root))
     command = args.command or [sys.executable, "-m", "pytest"]
     index = _index_for(root, args)
 
     if args.all:
         tests = _all_tests(index)
-        print(f"{_paint('impact', '1')} · --all: {len(tests)} тестов", flush=True)
+        print(f"{_paint('impact', '1')} {t('all', lang, total=len(tests))}", flush=True)
     else:
         try:
             changed = changed_files(root, args.base, paths=args.path or None, include_untracked=not args.no_untracked)
@@ -158,10 +165,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         tests = list(selection.tests)
         if not tests and args.fallback_all:
             tests = _all_tests(index)
-            print(f"{_paint('impact', '1')} · затронутых нет, --fallback-all → все тесты", flush=True)
-        _print_selection(selection, args.base, explain=args.explain)
+            print(f"{_paint('impact', '1')} {t('fallback', lang)}", flush=True)
+        _print_selection(selection, args.base, explain=args.explain, lang=lang)
         if not tests:
-            print("impact: запускать нечего (exit 0)")
+            print(t("nothing_to_run", lang))
             return 0
 
     argv = [*command, *tests]
@@ -169,7 +176,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     try:
         return subprocess.call(argv, cwd=str(root))
     except FileNotFoundError:
-        print(f"impact: команда не найдена: {command[0]}", file=sys.stderr)
+        print(t("command_missing", lang, command=command[0]), file=sys.stderr)
         return 127
 
 
@@ -178,72 +185,75 @@ def _cmd_who_imports(args: argparse.Namespace) -> int:
     index = _index_for(root, args)
     name = args.module
     if name not in index.modules and name not in index.packages:
-        print(f"impact: модуль {name} не найден", file=sys.stderr)
+        print(t("module_missing", args.lang, name=name), file=sys.stderr)
         return 1
     dependents = index.dependents(name)
-    print(f"{name}: {len(dependents)} импортёров")
+    print(t("importers", args.lang, name=name, count=len(dependents)))
     for dependent in sorted(dependents, key=lambda item: index.modules[item].path):
         print(f"  {index.modules[dependent].path}")
     return 0
 
 
 def _add_common(sp: argparse.ArgumentParser) -> None:
-    sp.add_argument("--base", help="с чем сравнивать (по умолчанию из [tool.impact] или origin/main, main, HEAD)")
-    sp.add_argument("--root", default=".", help="корень проекта (по умолчанию — корень git)")
-    sp.add_argument("--path", action="append", help="ограничить дифф путём (можно несколько)")
-    sp.add_argument("--all", action="store_true", help="все тесты, без анализа")
-    sp.add_argument("--no-untracked", action="store_true", help="не учитывать новые неотслеживаемые файлы")
-    sp.add_argument("--fallback-all", action="store_true", help="если затронутых нет, запустить все")
-    sp.add_argument("--explain", action="store_true", help="показать цепочку импортов")
+    sp.add_argument("--base", help="what to compare against (default: [tool.impact], origin/main, main, HEAD)")
+    sp.add_argument("--root", default=".", help="project root (default: the git root)")
+    sp.add_argument("--path", action="append", help="restrict the diff to a path (repeatable)")
+    sp.add_argument("--all", action="store_true", help="every test, no analysis")
+    sp.add_argument("--no-untracked", action="store_true", help="ignore new untracked files")
+    sp.add_argument("--fallback-all", action="store_true", help="run everything when nothing is impacted")
+    sp.add_argument("--explain", action="store_true", help="show the import chain for each test")
     sp.add_argument(
         "--strict",
         action="store_true",
-        help="идти по ре-экспортам через __init__.py (больше тестов, меньше риска пропустить)",
+        help="follow re-exports through __init__.py (more tests, fewer misses)",
     )
     sp.add_argument(
         "--mode",
         choices=("any", "all"),
-        help="any: хватает одного изменённого модуля; all: тест должен покрывать все",
+        help="any: one changed module is enough; all: a test must cover every change",
     )
-    sp.add_argument("--no-cache", action="store_true", help="не читать и не писать кэш разбора")
+    sp.add_argument("--no-cache", action="store_true", help="do not read or write the parse cache")
     sp.add_argument(
         "--ignore",
         action="append",
-        help="glob-шаблон файлов, которые не влияют на тесты (можно несколько)",
+        help="glob for files that cannot affect tests (repeatable)",
     )
+    sp.add_argument("--lang", choices=LANGS, help="output language (default: en)")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="impact",
-        description="Запускает только те тесты, которые затронуты изменением кода.",
+        description="Run only the tests your diff actually touches.",
     )
     parser.add_argument("--version", action="version", version=f"impact {__version__}")
     sub = parser.add_subparsers(dest="command_name", required=True)
 
-    p_select = sub.add_parser("select", help="напечатать затронутые тестовые файлы")
+    p_select = sub.add_parser("select", help="print the impacted test files")
     _add_common(p_select)
-    p_select.add_argument("--json", action="store_true", help="машиночитаемый вывод")
-    p_select.add_argument("--quiet", action="store_true", help="только пути, по одному в строке")
+    p_select.add_argument("--json", action="store_true", help="machine-readable output")
+    p_select.add_argument("--quiet", action="store_true", help="paths only, one per line")
     p_select.set_defaults(handler=_cmd_select)
 
-    p_run = sub.add_parser("run", help="запустить затронутые тесты")
+    p_run = sub.add_parser("run", help="run the impacted tests")
     _add_common(p_run)
-    p_run.add_argument("runner", nargs=argparse.REMAINDER, help="команда после --, например: -- pytest -q")
+    p_run.add_argument("runner", nargs=argparse.REMAINDER, help="command after --, e.g. -- pytest -q")
     p_run.set_defaults(handler=_cmd_run)
 
-    p_who = sub.add_parser("who-imports", help="кто импортирует модуль")
-    p_who.add_argument("module", help="точечное имя модуля, например pkg.cli")
+    p_who = sub.add_parser("who-imports", help="show which modules import a module")
+    p_who.add_argument("module", help="dotted module name, e.g. pkg.cli")
     p_who.add_argument("--root", default=".")
     p_who.add_argument("--no-cache", action="store_true")
+    p_who.add_argument("--lang", choices=LANGS, help="output language (default: en)")
     p_who.set_defaults(handler=_cmd_who_imports)
 
     return parser
 
 
-def _apply_config(args: argparse.Namespace) -> None:
-    """Достраивает аргументы значениями из [tool.impact]."""
-    config: Config = load_config(_head(Path(args.root)))
+def _apply_config(args: argparse.Namespace, config: Config | None = None) -> None:
+    """Fill arguments from [tool.impact]; explicit flags win."""
+    if config is None:
+        config = load_config(_head(Path(args.root)))
     if getattr(args, "base", None) is None:
         args.base = config.base
     args.strict = bool(getattr(args, "strict", False)) or config.strict
@@ -251,6 +261,7 @@ def _apply_config(args: argparse.Namespace) -> None:
     args.no_cache = bool(getattr(args, "no_cache", False)) or config.no_cache
     args.mode = getattr(args, "mode", None) or config.mode
     args.ignore = tuple(getattr(args, "ignore", None) or ()) + config.ignore
+    args.lang = resolve_lang(getattr(args, "lang", None), config.lang, os.environ.get("IMPACT_LANG"))
 
 
 def main(argv: list[str] | None = None) -> int:

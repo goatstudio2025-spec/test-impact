@@ -131,3 +131,15 @@ def test_config_survives_without_tomllib(configured: Path, monkeypatch: pytest.M
     assert config.base == "origin/develop"
     assert config.mode == "all"
     assert config.ignore == ("gen/*", "*.pb.py")
+
+
+def test_lang_is_parsed(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[tool.impact]\nlang = "ru"\n', encoding="utf-8")
+
+    assert load_config(tmp_path).lang == "ru"
+
+
+def test_unknown_lang_is_dropped(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[tool.impact]\nlang = "klingon"\n', encoding="utf-8")
+
+    assert load_config(tmp_path).lang is None

@@ -1,12 +1,12 @@
-"""Чтение настроек impact из pyproject.toml.
+"""Read impact settings from pyproject.toml.
 
-Настройки читаются из ``[tool.impact]`` и работают как значения по умолчанию:
-флаги командной строки их перекрывают.
+Settings come from ``[tool.impact]`` and act as defaults: command-line flags
+win over them.
 
-На Python 3.11+ используется стандартный ``tomllib``. На 3.9–3.10 его нет, а
-тащить зависимость ради одной секции не хочется, поэтому там работает
-упрощённый разбор: строки, булевы значения и массивы строк в одну строку —
-ровно то, что описано в README.
+On Python 3.11+ the standard ``tomllib`` is used. There is none on 3.9–3.10,
+and pulling a dependency in for a single section is not worth it, so a small
+parser handles the documented subset there: strings, booleans and single-line
+arrays of strings.
 """
 
 from __future__ import annotations
@@ -16,10 +16,12 @@ from pathlib import Path
 
 __all__ = ["Config", "load_config"]
 
+LANGS = ("en", "ru")
+
 
 @dataclass(frozen=True)
 class Config:
-    """Настройки из ``[tool.impact]``."""
+    """Settings from ``[tool.impact]``."""
 
     base: str | None = None
     strict: bool = False
@@ -27,10 +29,11 @@ class Config:
     mode: str | None = None
     no_cache: bool = False
     ignore: tuple[str, ...] = ()
+    lang: str | None = None
 
 
 def _parse_scalar(raw: str) -> object:
-    """Значение из простого TOML: строка, bool, число или массив строк."""
+    """A value from simple TOML: string, bool, number or array of strings."""
     text = raw.strip()
     if text.startswith("[") and text.endswith("]"):
         body = text[1:-1].strip()
@@ -52,7 +55,7 @@ def _parse_scalar(raw: str) -> object:
 
 
 def _read_section_fallback(path: Path) -> dict:
-    """Упрощённое чтение ``[tool.impact]`` без tomllib (Python < 3.11)."""
+    """Read ``[tool.impact]`` without tomllib (Python < 3.11)."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -90,7 +93,7 @@ def _read_section(path: Path) -> dict:
 
 
 def load_config(root: Path) -> Config:
-    """Читает ``[tool.impact]`` из pyproject.toml в корне, если он есть."""
+    """Read ``[tool.impact]`` from pyproject.toml in the project root."""
     path = root / "pyproject.toml"
     if not path.is_file():
         return Config()
@@ -110,6 +113,10 @@ def load_config(root: Path) -> Config:
     if not isinstance(mode, str) or mode not in {"any", "all"}:
         mode = None
 
+    lang = section.get("lang")
+    if not isinstance(lang, str) or lang not in LANGS:
+        lang = None
+
     return Config(
         base=str(section["base"]) if section.get("base") else None,
         strict=bool(section.get("strict", False)),
@@ -117,4 +124,5 @@ def load_config(root: Path) -> Config:
         mode=mode,
         no_cache=bool(section.get("no_cache", False)),
         ignore=ignore,
+        lang=lang,
     )
