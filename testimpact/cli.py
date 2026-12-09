@@ -14,9 +14,24 @@ from .gitdiff import GitError, changed_files, guess_base, repo_root
 from .index import build_index
 from .select import Selection, all_tests, select
 
-__all__ = ["main"]
+__all__ = ["build_parser", "main"]
 
 _COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _setup_io() -> None:
+    """UTF-8 на выводе: иначе Windows-консоль с cp1252 падает на кириллице."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if encoding in {"utf8", "utf_8"}:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):  # поток уже закрыт или не TextIOWrapper
+            pass
 
 
 def _paint(text: str, code: str) -> str:
@@ -65,6 +80,9 @@ def _cmd_select(args: argparse.Namespace) -> int:
         payload = {"tests": tests, "total": len(tests), "base": None, "reason": "все тесты (--all)"}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif args.quiet:
+            for path in tests:
+                print(path)
         else:
             print(f"{_paint('impact', '1')} · --all: {len(tests)} тестов")
             for path in tests:
@@ -197,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _setup_io()
     parser = build_parser()
     args = parser.parse_args(argv)
     if getattr(args, "runner", None):
