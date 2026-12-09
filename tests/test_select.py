@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from testimpact.gitdiff import ChangedFile
 from testimpact.index import build_index, is_test_path, module_name_for_path
 from testimpact.index import test_modules as index_test_modules
@@ -111,3 +113,42 @@ def test_all_tests_helper(project: Path) -> None:
 
     assert [module.path for module in index_test_modules(index)] == all_tests(project)
     assert len(all_tests(project)) == 4
+
+
+def _write(root: Path, rel: str, body: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
+@pytest.fixture
+def reexport_project(tmp_path: Path) -> Path:
+    """Пакет, который ре-экспортирует функцию из подмодуля."""
+    _write(tmp_path, "pkg/__init__.py", "from pkg.a import fa\n")
+    _write(tmp_path, "pkg/a.py", "def fa():\n    return 1\n")
+    _write(tmp_path, "pkg/b.py", "def fb():\n    return 2\n")
+    _write(tmp_path, "tests/test_reexport.py", "from pkg import fa\n\n\ndef test_fa():\n    assert fa() == 1\n")
+    _write(tmp_path, "tests/test_package_only.py", "import pkg\n\n\ndef test_mod():\n    assert pkg\n")
+    _write(tmp_path, "tests/test_b.py", "from pkg.b import fb\n\n\ndef test_fb():\n    assert fb() == 2\n")
+    return tmp_path
+
+
+def test_reexport_resolves_to_submodule(reexport_project: Path) -> None:
+    selection = select(reexport_project, _changed("pkg/a.py"))
+
+    assert selection.tests == ["tests/test_reexport.py"]
+
+
+def test_import_of_package_alone_is_not_strict(reexport_project: Path) -> None:
+    # test_package_only импортирует только пакет: без --strict такая связь не тянется
+    selection = select(reexport_project, _changed("pkg/a.py"))
+    assert "tests/test_package_only.py" not in selection.tests
+
+    strict = select(reexport_project, _changed("pkg/a.py"), strict=True)
+    assert "tests/test_package_only.py" in strict.tests
+
+
+def test_unrelated_submodule_not_selected(reexport_project: Path) -> None:
+    selection = select(reexport_project, _changed("pkg/b.py"))
+
+    assert selection.tests == ["tests/test_b.py"]

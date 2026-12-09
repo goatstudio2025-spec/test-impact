@@ -24,6 +24,7 @@ def select_from_diff(
     *,
     root: str | Path = ".",
     include_untracked: bool = True,
+    strict: bool = False,
 ) -> Selection:
     """Отбирает затронутые тесты относительно ветки ``base``."""
     project = Path(root).resolve()
@@ -32,4 +33,4 @@ def select_from_diff(
     except GitError:
         pass
     changed = changed_files(project, base, include_untracked=include_untracked)
-    return select(project, changed)
+    return select(project, changed, strict=strict)

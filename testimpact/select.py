@@ -89,8 +89,13 @@ class Selection:
         return round(100.0 * self.skipped / self.total, 1)
 
 
-def _import_chain(index: Index, start: str, targets: set[str]) -> list[str] | None:
-    """Кратчайший путь по импортам от тестового модуля до затронутого."""
+def _import_chain(index: Index, start: str, targets: set[str], *, strict: bool = False) -> list[str] | None:
+    """Кратчайший путь по импортам от тестового модуля до затронутого.
+
+    По умолчанию через ``__init__.py`` пакетов не идём: там обычно только
+    ре-экспорты, и без этого любой модуль пакета «влияет» на весь пакет.
+    С ``strict=True`` учитываем и такие связи.
+    """
     parent: dict[str, str | None] = {start: None}
     queue = deque([start])
     while queue:
@@ -103,6 +108,9 @@ def _import_chain(index: Index, start: str, targets: set[str]) -> list[str] | No
                 chain.append(module.path if module else cursor.replace(".", "/") + ".py")
                 cursor = parent[cursor]
             return list(reversed(chain))
+        module = index.modules.get(node)
+        if module is not None and module.is_package and not strict:
+            continue
         for dep in sorted(index.deps.get(node, ())):
             if dep not in parent:
                 parent[dep] = node
@@ -155,7 +163,13 @@ def _conftest_for(test_path: str, conftest_dirs: list[str]) -> str | None:
     return None
 
 
-def select(root, changed: dict[str, ChangedFile], *, index: Index | None = None) -> Selection:
+def select(
+    root,
+    changed: dict[str, ChangedFile],
+    *,
+    index: Index | None = None,
+    strict: bool = False,
+) -> Selection:
     """Отбирает тестовые файлы, затронутые изменениями ``changed``."""
     index = index or build_index(root)
     tests = test_modules(index)
@@ -187,7 +201,7 @@ def select(root, changed: dict[str, ChangedFile], *, index: Index | None = None)
             result.tests.append(module.path)
             result.reasons[module.path] = [module.path, conftest]
             continue
-        chain = _import_chain(index, module.name, changed_modules)
+        chain = _import_chain(index, module.name, changed_modules, strict=strict)
         if chain is not None:
             result.tests.append(module.path)
             result.reasons[module.path] = chain

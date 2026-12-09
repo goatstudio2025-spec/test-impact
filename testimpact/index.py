@@ -2,6 +2,10 @@
 
 Строится без запуска кода: файлы читаются через ``ast``. Внешние пакеты
 (pytest, requests, ...) в граф не попадают — только модули самого проекта.
+
+Отдельно разбираются ре-экспорты: если ``pkg/__init__.py`` содержит
+``from pkg.a import fa``, то ``from pkg import fa`` в тесте даёт зависимость
+от ``pkg/a.py``, а не от всего пакета.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from pathlib import Path, PurePosixPath
 __all__ = [
     "Index",
     "Module",
+    "RawImport",
     "build_index",
     "is_test_path",
     "module_name_for_path",
@@ -30,7 +35,6 @@ _IGNORED_DIRS = {
     ".venv",
     "venv",
     "env",
-    ".env",
     ".tox",
     ".nox",
     "build",
@@ -46,10 +50,7 @@ _IGNORED_SUFFIXES = (".egg-info",)
 
 
 def _is_ignored(path: Path) -> bool:
-    for part in path.parts:
-        if part in _IGNORED_DIRS or part.endswith(_IGNORED_SUFFIXES):
-            return True
-    return False
+    return any(part in _IGNORED_DIRS or part.endswith(_IGNORED_SUFFIXES) for part in path.parts)
 
 
 @dataclass(frozen=True)
@@ -61,15 +62,24 @@ class Module:
     is_package: bool = False
 
 
+@dataclass(frozen=True)
+class RawImport:
+    """Импорт до разрешения в модуль проекта."""
+
+    base: str
+    names: tuple[str, ...] = ()
+
+
 @dataclass
 class Index:
-    """Результат сканирования: модули, пакеты и граф зависимостей."""
+    """Результат сканирования: модули, пакеты, граф зависимостей и ре-экспорты."""
 
     root: Path
-    modules: dict[str, Module] = field(default_factory=dict)  # имя -> модуль
-    packages: set[str] = field(default_factory=set)  # точечные имена пакетов
-    by_path: dict[str, Module] = field(default_factory=dict)  # путь -> модуль
-    deps: dict[str, set[str]] = field(default_factory=dict)  # модуль -> на что ссылается
+    modules: dict[str, Module] = field(default_factory=dict)
+    packages: set[str] = field(default_factory=set)
+    by_path: dict[str, Module] = field(default_factory=dict)
+    deps: dict[str, set[str]] = field(default_factory=dict)
+    exports: dict[tuple[str, str], str] = field(default_factory=dict)
     parse_errors: dict[str, str] = field(default_factory=dict)
 
     def dependents(self, name: str) -> set[str]:
@@ -91,66 +101,94 @@ def module_name_for_path(index: Index, path: str) -> str | None:
         return module.name
     if not path.endswith(".py"):
         return None
-    guessed = _dotted(PurePosixPath(path))
-    return guessed or None
+    return _dotted(PurePosixPath(path)) or None
 
 
-def _collect_imports(tree: ast.AST) -> set[str]:
-    """Сырые имена импортов из дерева; относительные импорты раскрываются частично."""
-    found: set[str] = set()
+def _package_of(module: Module) -> str:
+    if module.is_package:
+        return module.name
+    return module.name.rsplit(".", 1)[0] if "." in module.name else ""
+
+
+def _top_level_names(tree: ast.Module) -> set[str]:
+    """Имена, которые модуль определяет на верхнем уровне (для ре-экспорта)."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+def _absolute_base(node: ast.ImportFrom, package: str) -> str:
+    """Раскрывает ``from .sub import x`` в абсолютное имя пакета."""
+    if not node.level:
+        return node.module or ""
+    parts = package.split(".") if package else []
+    drop = node.level - 1
+    if drop > 0:
+        parts = parts[:-drop] if drop <= len(parts) else []
+    if node.module:
+        parts = [*parts, *node.module.split(".")]
+    return ".".join(part for part in parts if part)
+
+
+def _raw_imports(tree: ast.Module, package: str) -> list[RawImport]:
+    found: list[RawImport] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                found.add(alias.name)
+                found.append(RawImport(alias.name))
         elif isinstance(node, ast.ImportFrom):
-            base = node.module or ""
-            if node.level:  # from . import x / from ..pkg import y
-                continue  # без знания пакета точно не разрешить, пакеты обработаем ниже
-            for alias in node.names:
-                if alias.name == "*":
-                    found.add(base)
-                    continue
-                found.add(f"{base}.{alias.name}" if base else alias.name)
-                if base:
-                    found.add(base)
-    return {name for name in found if name}
-
-
-def _collect_relative(tree: ast.AST, package: str) -> set[str]:
-    """Относительные импорты: ``from . import cli`` внутри пакета ``pkg``."""
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level:
-            base_parts = package.split(".") if package else []
-            # level=1 -> текущий пакет, level=2 -> на уровень выше
-            drop = node.level - 1
-            if drop > 0:
-                base_parts = base_parts[:-drop] if drop <= len(base_parts) else []
-            if node.module:
-                base_parts = [*base_parts, *node.module.split(".")]
-            base = ".".join(part for part in base_parts if part)
-            for alias in node.names:
-                if alias.name != "*":
-                    found.add(f"{base}.{alias.name}" if base else alias.name)
-            if base:
-                found.add(base)
+            base = _absolute_base(node, package)
+            names = tuple(alias.name for alias in node.names if alias.name != "*")
+            if base or names:
+                found.append(RawImport(base, names))
     return found
 
 
-def _resolve(raw: str, index: Index) -> list[str]:
-    """Превращает строку импорта в существующие модули и пакеты проекта."""
-    parts = raw.split(".")
+def _resolve(raw: RawImport, index: Index) -> list[str]:
+    """Строка импорта -> существующие модули/пакеты проекта."""
     hits: list[str] = []
-    for size in range(len(parts), 0, -1):
-        candidate = ".".join(parts[:size])
-        if candidate in index.modules or candidate in index.packages:
-            hits.append(candidate)
+
+    def add_prefixes(name: str) -> None:
+        parts = name.split(".")
+        for size in range(len(parts), 0, -1):
+            candidate = ".".join(parts[:size])
+            if candidate in index.modules or candidate in index.packages:
+                if candidate not in hits:
+                    hits.append(candidate)
+
+    for name in raw.names:
+        # from pkg.mod import thing  ->  pkg.mod.thing, если это подмодуль
+        if raw.base and f"{raw.base}.{name}" in index.modules:
+            add_prefixes(f"{raw.base}.{name}")
+            continue
+        # from pkg import thing, где pkg/__init__.py ре-экспортирует thing
+        exported = index.exports.get((raw.base, name))
+        if exported:
+            add_prefixes(exported)
+    if raw.base:
+        add_prefixes(raw.base)
     return hits
 
 
 def build_index(root: Path) -> Index:
     """Сканирует проект и строит индекс модулей вместе с графом импортов."""
     index = Index(root=root)
+    trees: dict[str, ast.Module] = {}
+    defined: dict[str, set[str]] = {}
 
     files = sorted(p for p in root.rglob("*.py") if not _is_ignored(p.relative_to(root)))
     for path in files:
@@ -164,20 +202,30 @@ def build_index(root: Path) -> Index:
         if module.is_package:
             index.packages.add(name)
 
-    for module in index.modules.values():
-        path = root / module.path
         try:
             tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=module.path)
         except (SyntaxError, OSError) as exc:
             index.parse_errors[module.path] = f"{type(exc).__name__}: {exc}"
+            continue
+        trees[module.name] = tree
+        defined[module.name] = _top_level_names(tree)
+
+    # Ре-экспорты: то, что __init__.py пакета импортирует из своих подмодулей.
+    for package in index.packages:
+        prefix = f"{package}."
+        for child_name, names in defined.items():
+            if child_name.startswith(prefix) and child_name.count(".") == package.count(".") + 1:
+                for name in names:
+                    index.exports.setdefault((package, name), child_name)
+
+    for module in index.modules.values():
+        tree = trees.get(module.name)
+        if tree is None:
             index.deps[module.name] = set()
             continue
-
-        package = module.name if module.is_package else module.name.rsplit(".", 1)[0] if "." in module.name else ""
-        raw = _collect_imports(tree) | _collect_relative(tree, package)
         edges: set[str] = set()
-        for name in raw:
-            for hit in _resolve(name, index):
+        for raw in _raw_imports(tree, _package_of(module)):
+            for hit in _resolve(raw, index):
                 if hit != module.name:
                     edges.add(hit)
         index.deps[module.name] = edges

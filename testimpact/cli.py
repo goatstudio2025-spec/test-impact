@@ -12,7 +12,7 @@ from pathlib import Path
 from . import __version__
 from .gitdiff import GitError, changed_files, guess_base, repo_root
 from .index import build_index
-from .select import Selection, all_tests, classify, select
+from .select import Selection, all_tests, select
 
 __all__ = ["main"]
 
@@ -74,7 +74,7 @@ def _cmd_select(args: argparse.Namespace) -> int:
         print(f"impact: git: {exc}", file=sys.stderr)
         return 2
 
-    selection = select(root, changed)
+    selection = select(root, changed, strict=args.strict)
     if not selection.tests and args.fallback_all:
         selection.tests = all_tests(root)
         selection.reasons = {path: [path] for path in selection.tests}
@@ -119,7 +119,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         except GitError as exc:
             print(f"impact: git: {exc}", file=sys.stderr)
             return 2
-        selection = select(root, changed)
+        selection = select(root, changed, strict=args.strict)
         tests = list(selection.tests)
         if not tests and args.fallback_all:
             tests = all_tests(root)
@@ -168,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-untracked", action="store_true", help="не учитывать новые неотслеживаемые файлы")
         sp.add_argument("--fallback-all", action="store_true", help="если затронутых нет, запустить все")
         sp.add_argument("--explain", action="store_true", help="показать цепочку импортов")
+        sp.add_argument(
+            "--strict",
+            action="store_true",
+            help="идти по ре-экспортам через __init__.py (больше тестов, меньше риска пропустить)",
+        )
 
     p_select = sub.add_parser("select", help="напечатать затронутые тестовые файлы")
     common(p_select)
