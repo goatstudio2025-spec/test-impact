@@ -95,7 +95,7 @@ print(selection.tests, selection.reduction_pct)
 ## Разработка
 
 ```console
-python -m pytest          # 20 тестов
+python -m pytest          # 26 тестов
 ```
 
 Структура:
