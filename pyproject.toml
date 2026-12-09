@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "testimpact"
-version = "0.1.0"
+version = "0.2.0"
 description = "Запускает только те тесты, которые затронуты вашим диффом: граф импортов вместо полного прогона."
 readme = "README.md"
 requires-python = ">=3.9"

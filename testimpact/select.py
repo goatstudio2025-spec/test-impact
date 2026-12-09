@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import fnmatch
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
+from .cache import Cache
 from .gitdiff import ChangedFile
 from .index import Index, build_index, is_ignored_path, is_test_path, module_name_for_path, test_modules
 
@@ -71,6 +73,7 @@ class Selection:
     reasons: dict[str, list[str]] = field(default_factory=dict)
     changed_modules: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)
+    vanished: list[str] = field(default_factory=list)
     config_trigger: str | None = None
     parse_errors: dict[str, str] = field(default_factory=dict)
 
@@ -87,6 +90,17 @@ class Selection:
         if not self.total:
             return 0.0
         return round(100.0 * self.skipped / self.total, 1)
+
+
+@dataclass
+class Classified:
+    """Разбор диффа с точки зрения тестов."""
+
+    modules: list[str] = field(default_factory=list)
+    ignored: list[str] = field(default_factory=list)
+    config_trigger: str | None = None
+    conftest_dirs: list[str] = field(default_factory=list)
+    vanished: list[str] = field(default_factory=list)
 
 
 def _import_chain(index: Index, start: str, targets: set[str], *, strict: bool = False) -> list[str] | None:
@@ -118,39 +132,42 @@ def _import_chain(index: Index, start: str, targets: set[str], *, strict: bool =
     return None
 
 
-@dataclass
-class Classified:
-    """Разбор диффа с точки зрения тестов."""
-
-    modules: list[str] = field(default_factory=list)
-    ignored: list[str] = field(default_factory=list)
-    config_trigger: str | None = None
-    conftest_dirs: list[str] = field(default_factory=list)
+def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
 
 
-def classify(index: Index, changed: dict[str, ChangedFile]) -> Classified:
+def classify(
+    index: Index,
+    changed: dict[str, ChangedFile],
+    *,
+    ignore: tuple[str, ...] = (),
+) -> Classified:
     """Делит изменённые файлы на модули, конфиги, conftest и незначимые."""
     result = Classified()
     modules: set[str] = set()
 
     for path in sorted(changed):
-        if is_ignored_path(path):
+        if is_ignored_path(path) or _matches(path, ignore):
             continue
         if _is_global_config(path):
             result.config_trigger = result.config_trigger or path
             continue
-        if PurePosixPath(path).name == "conftest.py":
+        pure = PurePosixPath(path)
+        if pure.name == "conftest.py":
             # conftest влияет на все тесты своей директории и вложенных
-            parent = str(PurePosixPath(path).parent)
-            if parent != ".":
-                result.conftest_dirs.append(parent)
+            parent = str(pure.parent)
+            result.conftest_dirs.append("" if parent == "." else parent)
             continue
         if _is_docs(path):
             result.ignored.append(path)
             continue
+        if path in index.by_path:
+            modules.add(index.by_path[path].name)
+            continue
         name = module_name_for_path(index, path)
-        if name:
-            modules.add(name)
+        if name and pure.suffix == ".py":
+            # файла нет в индексе: удалён или добавлен только в диффе
+            result.vanished.append(path)
         else:
             result.ignored.append(path)
 
@@ -160,6 +177,8 @@ def classify(index: Index, changed: dict[str, ChangedFile]) -> Classified:
 
 def _conftest_for(test_path: str, conftest_dirs: list[str]) -> str | None:
     for parent in conftest_dirs:
+        if parent == "":
+            return "conftest.py"
         if test_path.startswith(parent + "/"):
             return f"{parent}/conftest.py"
     return None
@@ -171,17 +190,26 @@ def select(
     *,
     index: Index | None = None,
     strict: bool = False,
+    cache: Cache | None = None,
+    mode: str = "any",
+    ignore: tuple[str, ...] = (),
 ) -> Selection:
-    """Отбирает тестовые файлы, затронутые изменениями ``changed``."""
-    index = index or build_index(root)
+    """Отбирает тестовые файлы, затронутые изменениями ``changed``.
+
+    ``mode="any"`` (по умолчанию) — тест нужен, если достижим хотя бы один
+    изменённый модуль. ``mode="all"`` — только если достижимы все: так
+    остаются тесты, которые покрывают изменение целиком.
+    """
+    index = index or build_index(root, cache=cache)
     tests = test_modules(index)
-    info = classify(index, changed)
+    info = classify(index, changed, ignore=ignore)
     changed_modules = set(info.modules)
 
     result = Selection(
         total=len(tests),
         changed_modules=info.modules,
         ignored=info.ignored,
+        vanished=info.vanished,
         config_trigger=info.config_trigger,
         parse_errors=dict(index.parse_errors),
     )
@@ -192,7 +220,20 @@ def select(
             result.reasons[module.path] = [module.path, info.config_trigger]
         return result
 
+    # Удалённые модули: тесты, которые на них ссылаются, ломаются.
+    extra_targets: set[str] = set()
+    vanished_reason: dict[str, str] = {}
+    for path in info.vanished:
+        name = module_name_for_path(index, path)
+        if not name:
+            continue
+        for importer in index.importers_of_unresolved(name):
+            extra_targets.add(importer)
+            vanished_reason.setdefault(importer, path)
+
+    targets = changed_modules | extra_targets
     changed_paths = {path for path in changed}
+
     for module in tests:
         if module.path in changed_paths:
             result.tests.append(module.path)
@@ -203,13 +244,24 @@ def select(
             result.tests.append(module.path)
             result.reasons[module.path] = [module.path, conftest]
             continue
-        chain = _import_chain(index, module.name, changed_modules, strict=strict)
+        if module.name in extra_targets:
+            result.tests.append(module.path)
+            result.reasons[module.path] = [module.path, vanished_reason.get(module.name, "?")]
+            continue
+        if mode == "all" and len(changed_modules) > 1:
+            chains = [_import_chain(index, module.name, {one}, strict=strict) for one in sorted(changed_modules)]
+            if all(chain is not None for chain in chains):
+                result.tests.append(module.path)
+                result.reasons[module.path] = [part for chain in chains for part in (chain or [])]
+            continue
+        chain = _import_chain(index, module.name, targets, strict=strict)
         if chain is not None:
             result.tests.append(module.path)
             result.reasons[module.path] = chain
     return result
 
 
-def all_tests(root) -> list[str]:
+def all_tests(root, *, cache: Cache | None = None) -> list[str]:
     """Все тестовые файлы проекта."""
-    return [module.path for module in test_modules(build_index(root)) if is_test_path(module.path)]
+    index = build_index(root, cache=cache)
+    return [module.path for module in test_modules(index) if is_test_path(module.path)]

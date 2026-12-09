@@ -154,3 +154,56 @@ def test_unrelated_submodule_not_selected(reexport_project: Path) -> None:
     selection = select(reexport_project, _changed("pkg/b.py"))
 
     assert selection.tests == ["tests/test_b.py"]
+
+
+def test_root_conftest_runs_everything(project: Path) -> None:
+    (project / "conftest.py").write_text("import pytest\n", encoding="utf-8")
+
+    selection = select(project, _changed("conftest.py"))
+
+    assert selection.selected == selection.total == 4
+    assert selection.reasons["tests/test_pure.py"] == ["tests/test_pure.py", "conftest.py"]
+
+
+def test_deleted_module_selects_its_importers(project: Path) -> None:
+    (project / "pkg" / "util.py").unlink()
+    changed = {"pkg/util.py": ChangedFile(path="pkg/util.py", deleted=True)}
+
+    selection = select(project, changed)
+
+    # pkg/util.py импортирует pkg/cli.py, а он — tests/test_cli.py
+    assert selection.tests == ["tests/test_cli.py"]
+    assert selection.vanished == ["pkg/util.py"]
+
+
+def test_deleted_unknown_module_selects_nothing_extra(project: Path) -> None:
+    changed = {"pkg/never_existed.py": ChangedFile(path="pkg/never_existed.py", deleted=True)}
+
+    selection = select(project, changed)
+
+    assert selection.tests == []
+    assert selection.vanished == ["pkg/never_existed.py"]
+
+
+def test_mode_all_requires_every_changed_module(project: Path) -> None:
+    changed = _changed("pkg/core.py", "pkg/util.py")
+
+    any_mode = select(project, changed, mode="any")
+    all_mode = select(project, changed, mode="all")
+
+    assert any_mode.tests == ["tests/test_cli.py", "tests/test_core.py"]
+    assert all_mode.tests == ["tests/test_cli.py"]
+
+
+def test_ignore_patterns_skip_paths(project: Path) -> None:
+    selection = select(project, _changed("pkg/other.py"), ignore=("pkg/other.py",))
+
+    assert selection.tests == []
+    assert selection.ignored == []
+
+
+def test_ignored_service_paths_do_not_appear(project: Path) -> None:
+    selection = select(project, _changed("pkg/__pycache__/core.cpython-312.pyc"))
+
+    assert selection.tests == []
+    assert selection.ignored == []
