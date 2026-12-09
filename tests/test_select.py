@@ -42,6 +42,8 @@ def test_test_detection() -> None:
     assert is_test_path("pkg/core_test.py")
     assert is_test_path("test/e2e_flow.py")
     assert not is_test_path("pkg/core.py")
+    assert not is_test_path("tests/__init__.py")
+    assert not is_test_path("tests/conftest.py")
 
 
 def test_core_change_reaches_transitive_test(project: Path) -> None:

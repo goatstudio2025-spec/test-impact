@@ -245,7 +245,7 @@ def build_index(root: Path) -> Index:
 def is_test_path(path: str) -> bool:
     """Похож ли путь на тестовый файл."""
     pure = PurePosixPath(path)
-    if pure.suffix != ".py" or pure.name == "__init__.py":
+    if pure.suffix != ".py" or pure.name in {"__init__.py", "conftest.py"}:
         return False
     stem = pure.stem
     if stem.startswith("test_") or stem.endswith("_test"):
