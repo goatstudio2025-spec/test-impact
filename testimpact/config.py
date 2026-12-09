@@ -2,6 +2,11 @@
 
 Настройки читаются из ``[tool.impact]`` и работают как значения по умолчанию:
 флаги командной строки их перекрывают.
+
+На Python 3.11+ используется стандартный ``tomllib``. На 3.9–3.10 его нет, а
+тащить зависимость ради одной секции не хочется, поэтому там работает
+упрощённый разбор: строки, булевы значения и массивы строк в одну строку —
+ровно то, что описано в README.
 """
 
 from __future__ import annotations
@@ -24,16 +29,64 @@ class Config:
     ignore: tuple[str, ...] = ()
 
 
-def _load_toml(path: Path) -> dict:
+def _parse_scalar(raw: str) -> object:
+    """Значение из простого TOML: строка, bool, число или массив строк."""
+    text = raw.strip()
+    if text.startswith("[") and text.endswith("]"):
+        body = text[1:-1].strip()
+        if not body:
+            return []
+        return [_parse_scalar(part) for part in body.split(",")]
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1]
+    if text in {"true", "false"}:
+        return text == "true"
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+def _read_section_fallback(path: Path) -> dict:
+    """Упрощённое чтение ``[tool.impact]`` без tomllib (Python < 3.11)."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    section: dict[str, object] = {}
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            inside = stripped.replace(" ", "") == "[tool.impact]"
+            continue
+        if not inside or "=" not in stripped:
+            continue
+        key, _, raw = stripped.partition("=")
+        section[key.strip()] = _parse_scalar(raw)
+    return section
+
+
+def _read_section(path: Path) -> dict:
     try:
         import tomllib
-    except ModuleNotFoundError:  # Python < 3.11
-        return {}
+    except ModuleNotFoundError:
+        return _read_section_fallback(path)
+
     try:
         with path.open("rb") as handle:
-            return tomllib.load(handle)
+            data = tomllib.load(handle)
     except (OSError, ValueError):
         return {}
+    section = (data.get("tool") or {}).get("impact")
+    return section if isinstance(section, dict) else {}
 
 
 def load_config(root: Path) -> Config:
@@ -41,9 +94,8 @@ def load_config(root: Path) -> Config:
     path = root / "pyproject.toml"
     if not path.is_file():
         return Config()
-    data = _load_toml(path)
-    section = (data.get("tool") or {}).get("impact")
-    if not isinstance(section, dict):
+    section = _read_section(path)
+    if not section:
         return Config()
 
     ignore = section.get("ignore") or ()
@@ -55,9 +107,7 @@ def load_config(root: Path) -> Config:
         ignore = ()
 
     mode = section.get("mode")
-    if isinstance(mode, str) and mode in {"any", "all"}:
-        pass
-    else:
+    if not isinstance(mode, str) or mode not in {"any", "all"}:
         mode = None
 
     return Config(

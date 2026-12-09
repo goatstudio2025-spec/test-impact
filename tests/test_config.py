@@ -80,3 +80,54 @@ def test_config_applies_when_flags_absent(configured: Path) -> None:
     _apply_config(args)
 
     assert args.base == "origin/develop"
+
+
+def test_fallback_parser_reads_documented_subset(tmp_path: Path) -> None:
+    """Резервный разбор (Python < 3.11) понимает то, что описано в README."""
+    from testimpact.config import _read_section_fallback
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n\n'
+        "[tool.impact]\n"
+        'base = "origin/main"   \n'
+        "strict = true\n"
+        "no_cache = false\n"
+        'ignore = ["gen/*", "*.pb.py"]\n'
+        "\n[tool.other]\nbase = \"ignored\"\n",
+        encoding="utf-8",
+    )
+
+    section = _read_section_fallback(tmp_path / "pyproject.toml")
+
+    assert section["base"] == "origin/main"
+    assert section["strict"] is True
+    assert section["no_cache"] is False
+    assert section["ignore"] == ["gen/*", "*.pb.py"]
+
+
+def test_fallback_parser_ignores_other_sections(tmp_path: Path) -> None:
+    from testimpact.config import _read_section_fallback
+
+    (tmp_path / "pyproject.toml").write_text('[tool.other]\nbase = "nope"\n', encoding="utf-8")
+
+    assert _read_section_fallback(tmp_path / "pyproject.toml") == {}
+
+
+def test_config_survives_without_tomllib(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """На 3.9/3.10 tomllib нет — конфиг должен читаться резервным путём."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "tomllib":
+            raise ModuleNotFoundError("no tomllib")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    config = load_config(configured)
+
+    assert config.base == "origin/develop"
+    assert config.mode == "all"
+    assert config.ignore == ("gen/*", "*.pb.py")
