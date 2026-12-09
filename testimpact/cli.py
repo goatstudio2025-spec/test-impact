@@ -43,7 +43,10 @@ def _print_selection(selection: Selection, base: str | None, *, explain: bool) -
     if selection.config_trigger:
         print(f"  конфиг {selection.config_trigger} → запускаем всё")
     if selection.ignored:
-        print(f"  не влияет на тесты: {', '.join(selection.ignored)}")
+        shown = ", ".join(selection.ignored[:5])
+        if len(selection.ignored) > 5:
+            shown += f" и ещё {len(selection.ignored) - 5}"
+        print(f"  не влияет на тесты: {shown}")
     if not selection.tests:
         print("  затронутых тестов нет")
     for path in selection.tests:

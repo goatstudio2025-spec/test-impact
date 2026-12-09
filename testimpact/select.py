@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from .gitdiff import ChangedFile
-from .index import Index, build_index, is_test_path, module_name_for_path, test_modules
+from .index import Index, build_index, is_ignored_path, is_test_path, module_name_for_path, test_modules
 
 __all__ = ["Classified", "Selection", "all_tests", "classify", "select"]
 
@@ -134,6 +134,8 @@ def classify(index: Index, changed: dict[str, ChangedFile]) -> Classified:
     modules: set[str] = set()
 
     for path in sorted(changed):
+        if is_ignored_path(path):
+            continue
         if _is_global_config(path):
             result.config_trigger = result.config_trigger or path
             continue

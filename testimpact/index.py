@@ -19,6 +19,7 @@ __all__ = [
     "Module",
     "RawImport",
     "build_index",
+    "is_ignored_path",
     "is_test_path",
     "module_name_for_path",
     "test_modules",
@@ -51,6 +52,14 @@ _IGNORED_SUFFIXES = (".egg-info",)
 
 def _is_ignored(path: Path) -> bool:
     return any(part in _IGNORED_DIRS or part.endswith(_IGNORED_SUFFIXES) for part in path.parts)
+
+
+def is_ignored_path(path: str) -> bool:
+    """Служебный путь: кэш, venv, сборка, скомпилированные файлы."""
+    parts = PurePosixPath(path).parts
+    if any(part in _IGNORED_DIRS or part.endswith(_IGNORED_SUFFIXES) for part in parts):
+        return True
+    return PurePosixPath(path).suffix in {".pyc", ".pyo", ".pyd"}
 
 
 @dataclass(frozen=True)
